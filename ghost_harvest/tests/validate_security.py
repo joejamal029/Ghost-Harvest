@@ -101,14 +101,20 @@ for must_have in [
     found = any(must_have in label_str for label_str in labels)
     check(f"Signature for {must_have}", found)
 
-# Test _parse_robocopy_bytes (BUG-004)
-print("\n[BUG-004] Pre-flight size parser")
-parse = a_mod.GhostHarvest._parse_robocopy_bytes
-check("Parse simple commas (12,345,678)", parse("Bytes : 12,345,678") == 12345678)
-check("Parse suffix 'm' (12,345,678 m)", parse("Bytes : 12,345,678 m") == 12345678 * 1024**2)
-check("Parse suffix 'k' and decimal dot (12,345.6 k)", parse("Bytes : 12,345.6 k") == int(12345.6 * 1024))
-check("Parse suffix 'm' and decimal comma (12,3 m)", parse("Bytes : 12,3 m") == int(12.3 * 1024**2))
-check("Parse simple raw digits (12345678)", parse("Bytes : 12345678") == 12345678)
+# Pre-flight totals (BUG-004)
+print("\n[BUG-004] Pre-flight summary parser")
+parse = a_mod.GhostHarvest._parse_robocopy_summary
+english = [
+    "               Total    Copied   Skipped  Mismatch    FAILED    Extras\n",
+    "    Dirs :         3         2         1         0         0         0\n",
+    "   Files :         5         3         2         0         0         0\n",
+    "   Bytes :     12345      2000     10345         0         0         0\n",
+    "   Times :   0:00:00   0:00:00                       0:00:00   0:00:00\n",
+]
+german = [ln.replace("Dirs", "Verzeich.").replace("Files", "Dateien") for ln in english]
+check("Reads found / to copy / bytes to copy", parse(english) == (5, 3, 2000))
+check("Works with translated labels", parse(german) == (5, 3, 2000))
+check("Returns None when robocopy printed no summary", parse(["ERROR 2 : not found"]) is None)
 
 # S8: RulesConfig Dynamic Overrides
 print("\n[S8] RulesConfig Dynamic Overrides")
@@ -164,4 +170,5 @@ with tempfile.TemporaryDirectory() as td:
 # Summary
 print(f"\n{'=' * 56}")
 print(f"  {passed} passed · {failed} failed")
-print(f"{'═' * 56}")
+print(f"{'=' * 56}")
+sys.exit(1 if failed else 0)

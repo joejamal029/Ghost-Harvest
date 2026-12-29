@@ -10,19 +10,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .constants import (
+    ARCHIVE_DOC_EXTS,
     BLOAT_DIRS,
     DANGEROUS_EXTS,
+    FILE_GROUPS,
     OLE_DOC_EXTS,
     SAFE_SCRIPT_EXTS,
     ZIP_DOC_EXTS,
 )
 
-__all__ = ["RulesConfig", "normalize_ext", "normalize_ext_set"]
+__all__ = ["RulesConfig", "normalize_ext", "normalize_ext_set", "parse_exts"]
 
 
 def normalize_ext(s: str) -> str:
@@ -65,6 +68,18 @@ def normalize_ext_set(items: str | list[str] | set[str]) -> set[str]:
     return result
 
 
+def parse_exts(text: str) -> set[str]:
+    """
+    Parse extensions typed by the user. Raises ValueError on anything else, because
+    a stray ``*.*`` would otherwise reach robocopy and block every file.
+    """
+    exts = normalize_ext_set(text)
+    for ext in sorted(exts):
+        if not re.fullmatch(r'\.[^\s.*?\\/:"<>|]+', ext):
+            raise ValueError(f'"{ext.lstrip(".")}" is not a file type. Use the ending only, such as .iso')
+    return exts
+
+
 @dataclass
 class RulesConfig:
     """
@@ -99,13 +114,55 @@ class RulesConfig:
             or self.custom_script_exts
         )
 
-    def override_counts(self) -> tuple[int, int, int]:
-        """Return (allowed_count, extra_blocked_exts_count, extra_blocked_dirs_count)."""
-        return (
-            len(self.allowed_exts),
-            len(self.extra_blocked_exts),
-            len(self.extra_blocked_dirs),
-        )
+    # ── Plain-language choices (settings dialog) ────────────────────────────────
+
+    def to_choices(self) -> tuple[set[str], set[str], set[str]]:
+        """
+        Return ``(groups kept, extra types kept, extra types blocked)``.
+
+        The extras hold only what the group choices do not already say.
+        """
+        keep = self.allowed_exts | self.custom_zip_doc_exts | self.custom_ole_doc_exts | self.custom_script_exts
+        block = set(self.extra_blocked_exts)
+        kept: set[str] = set()
+        for g in FILE_GROUPS:
+            if g.kept_by_default:
+                undecided = g.exts - keep
+                is_kept = not undecided or not undecided <= block
+            else:
+                undecided = g.exts - block
+                is_kept = bool(undecided) and undecided <= keep
+            if is_kept:
+                kept.add(g.key)
+                keep -= g.exts
+            else:
+                block -= g.exts
+        return kept, keep, block
+
+    @classmethod
+    def from_choices(cls, kept: set[str], keep: set[str], block: set[str], dirs: set[str]) -> RulesConfig:
+        """Inverse of :meth:`to_choices`. A type named in *keep* or *block* overrides its group."""
+        allowed, blocked = set(keep), set(block)
+        for g in FILE_GROUPS:
+            if g.kept_by_default and g.key not in kept:
+                blocked |= g.exts - keep
+            elif not g.kept_by_default and g.key in kept:
+                allowed |= g.exts - block
+        return cls(allowed_exts=allowed, extra_blocked_exts=blocked, extra_blocked_dirs=set(dirs))
+
+    def describe(self) -> str:
+        """One-line summary of what differs from the defaults, or an empty string."""
+        kept, keep, block = self.to_choices()
+        keeping = [g.title.lower() for g in FILE_GROUPS if g.key in kept and not g.kept_by_default]
+        blocking = [g.title.lower() for g in FILE_GROUPS if g.key not in kept and g.kept_by_default]
+        parts = [
+            f"{verb} {', '.join(items)}" for verb, items in [
+                ("keeping", keeping + sorted(keep)),
+                ("blocking", blocking + sorted(block)),
+                ("skipping", sorted(self.extra_blocked_dirs)),
+            ] if items
+        ]
+        return " · ".join(parts)
 
     def get_effective_dangerous_exts(self) -> list[str]:
         """
@@ -142,7 +199,11 @@ class RulesConfig:
 
     def get_effective_zip_doc_exts(self) -> set[str]:
         """Compute the set of extensions allowed for ZIP (PK) magic bytes."""
-        return ZIP_DOC_EXTS | self.custom_zip_doc_exts | self.allowed_exts
+        return (ZIP_DOC_EXTS | self.custom_zip_doc_exts | self.allowed_exts) - self.extra_blocked_exts
+
+    def get_effective_archive_exts(self) -> set[str]:
+        """Compute the set of extensions allowed for RAR and 7-Zip magic bytes."""
+        return (ARCHIVE_DOC_EXTS | self.allowed_exts) - self.extra_blocked_exts
 
     def get_effective_ole_doc_exts(self) -> set[str]:
         """Compute the set of extensions allowed for OLE magic bytes."""
@@ -221,8 +282,4 @@ class RulesConfig:
     def reset_disk_config(cls) -> None:
         """Remove persistent configuration file from disk."""
         path = cls.get_config_path()
-        if path.is_file():
-            try:
-                path.unlink()
-            except Exception:
-                pass
+        path.unlink(missing_ok=True)

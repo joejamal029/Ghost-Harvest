@@ -5,7 +5,14 @@ All security-critical lists are centralised here so they can be
 audited, expanded, and tested in one place.
 """
 
+from __future__ import annotations
+
+from typing import NamedTuple
+
 __all__ = [
+    "ARCHIVE_DOC_EXTS",
+    "FILE_GROUPS",
+    "FileGroup",
     "DANGEROUS_EXTS",
     "BLOAT_DIRS",
     "PLAIN_TEXT_EXTS",
@@ -14,7 +21,9 @@ __all__ = [
     "ZIP_DOC_EXTS",
     "OLE_DOC_EXTS",
     "SAFE_SCRIPT_EXTS",
-    "INTERNAL_PREFIX",
+    "NATIVE_EXEC_LABELS",
+    "LOG_FILENAME",
+    "MANIFEST_FILENAME",
     "ROBOCOPY_SUCCESS_CODES",
 ]
 
@@ -38,6 +47,34 @@ DANGEROUS_EXTS: list[str] = [
     "*.chm",
     # URL shortcuts — can redirect to malware
     "*.url", "*.website",
+]
+
+# ── File groups shown in the settings dialog ───────────────────────────────────
+# Every entry in DANGEROUS_EXTS belongs to exactly one group (checked by the tests).
+
+class FileGroup(NamedTuple):
+    key: str
+    title: str
+    note: str
+    exts: frozenset[str]
+    kept_by_default: bool = False
+
+
+FILE_GROUPS: list[FileGroup] = [
+    FileGroup("archives", "Compressed archives", ".zip .rar .7z — contents are not checked, so scan before opening",
+              frozenset({".zip", ".rar", ".7z"}), kept_by_default=True),
+    FileGroup("macros", "Office files with macros", ".docm .xlsm .pptm …",
+              frozenset({".docm", ".xlsm", ".pptm", ".dotm", ".xltm", ".potm"})),
+    FileGroup("scripts", "Scripts and help files", ".js .bat .ps1 .vbs .reg .chm …",
+              frozenset({".bat", ".cmd", ".vbs", ".js", ".wsf", ".wsh", ".ps1", ".psc1",
+                         ".hta", ".reg", ".inf", ".chm"})),
+    FileGroup("links", "Shortcuts and web links", ".lnk .url .website",
+              frozenset({".lnk", ".url", ".website"})),
+    FileGroup("programs", "Programs and installers", ".exe .msi .scr .jar …",
+              frozenset({".exe", ".com", ".scr", ".pif", ".msi", ".msp", ".mst",
+                         ".application", ".gadget", ".jar"})),
+    FileGroup("system", "Windows system files", ".dll .sys .drv .ocx .cpl",
+              frozenset({".dll", ".sys", ".drv", ".ocx", ".cpl"})),
 ]
 
 # ── Directories to skip ───────────────────────────────────────────────────────
@@ -104,6 +141,18 @@ EXEC_SIGS: list[tuple[int, bytes, str]] = [
     (0, b"\x23\x21",                         "Script with Shebang (#!)"),
 ]
 
+# Signatures of code Windows, Linux or macOS runs directly. Allowing an extension
+# such as .rar never excuses one of these; see PostCopyScanner._is_expected().
+NATIVE_EXEC_LABELS: set[str] = {
+    "Windows PE Executable (MZ)",
+    "Windows Shell Link (LNK)",
+    "ELF Executable",
+    "Mach-O / Java Class",
+    "Mach-O 32-bit",
+    "Mach-O 64-bit",
+    "Mach-O Fat Binary (BE)",
+}
+
 # Maximum header bytes to read for magic-byte matching.
 MAGIC_READ_SIZE: int = 16
 
@@ -120,6 +169,11 @@ ZIP_DOC_EXTS: set[str] = {
     ".zip",
 }
 
+# ── RAR / 7-Zip allowlist ─────────────────────────────────────────────────────
+# Archives a user may be recovering. Kept with a WARNING, like .zip above.
+
+ARCHIVE_DOC_EXTS: set[str] = {".rar", ".cbr", ".7z", ".cb7"}
+
 # ── OLE document allowlist ─────────────────────────────────────────────────────
 # Extensions where OLE (D0 CF 11 E0) magic bytes are expected and benign.
 
@@ -135,8 +189,9 @@ SAFE_SCRIPT_EXTS: set[str] = {
     ".py", ".pyw", ".sh", ".bash", ".pl", ".rb", ".php", ".lua", ".ps1", ".tcl",
 }
 
-# ── GhostHarvest internal file prefixes ────────────────────────────────────────
-INTERNAL_PREFIX = "_GhostHarvest"
+# ── GhostHarvest output files ────────────────────────────────────────
+LOG_FILENAME = "_GhostHarvest_log.txt"
+MANIFEST_FILENAME = "_BLOCKED.txt"
 
 # Robocopy exit code ranges (0-7 indicate success/copied without errors)
 ROBOCOPY_SUCCESS_CODES = range(8)

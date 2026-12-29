@@ -12,10 +12,10 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
-from .constants import INTERNAL_PREFIX
-from .utils import is_file_path, sha256
+from .constants import BLOAT_DIRS, DANGEROUS_EXTS, LOG_FILENAME
+from .utils import is_file_path, is_link, matches_dir_pattern, sha256
 
 __all__ = ["ParallelHashVerifier"]
 
@@ -39,13 +39,25 @@ class ParallelHashVerifier:
         dest: str,
         callback: Callable[[str, str], None] | None = None,
         abort_event: threading.Event | None = None,
+        *,
+        blocked_exts: set[str] | None = None,
+        skip_dirs: Iterable[str] | None = None,
+        removed: set[str] | None = None,
     ) -> tuple[int, int, int]:
         """
         Walk *dest*, hash each file, compare against *src*, and discover missing source transfers.
         Supports verifying individual files or complete directory hierarchies.
         Returns ``(ok, fail, missing_from_dest)`` counts.
+
+        *blocked_exts* and *skip_dirs* must match what robocopy was told to exclude,
+        and *removed* holds destination paths the scanner deleted. Files covered by
+        any of them are absent on purpose and are not counted as missing.
         """
         cb = callback or (lambda _m, _t: None)
+        removed = removed or set()
+        if blocked_exts is None:
+            blocked_exts = {e.removeprefix("*.").lower() for e in DANGEROUS_EXTS}
+        skip_patterns = list(BLOAT_DIRS if skip_dirs is None else skip_dirs)
 
         if is_file_path(src):
             src_file = Path(src)
@@ -54,6 +66,10 @@ class ParallelHashVerifier:
                 dst_file = Path(dest) / src_file.name
             else:
                 dst_file = Path(dest)
+
+            if str(dst_file) in removed:
+                cb("  Removed by the security scan; nothing to verify.\n", "dim")
+                return 0, 0, 0
 
             if not dst_file.exists():
                 cb(f"  ❌  MISSING AT DESTINATION: {src_file.name}\n", "bad")
@@ -79,9 +95,9 @@ class ParallelHashVerifier:
                 if abort_event and abort_event.is_set():
                     cb("  🛑  Verification cancelled by user.\n", "warn")
                     return 0, 0, 0
-                if fname.startswith(INTERNAL_PREFIX):
-                    continue
                 dst_path = Path(root_dir) / fname
+                if dst_path == Path(dest) / LOG_FILENAME:
+                    continue
                 try:
                     rel = dst_path.relative_to(dest)
                     src_path = Path(src) / rel
@@ -95,29 +111,38 @@ class ParallelHashVerifier:
 
         # Pass 2: Walk source to identify completely dropped transfers
         missing_from_dest = 0
-        from .constants import DANGEROUS_EXTS, BLOAT_DIRS
-        blocked_exts_set = {e.removeprefix("*.").lower() for e in DANGEROUS_EXTS}
-        skip_dirs_set = {d.casefold() for d in BLOAT_DIRS}
+        unlisted = 0
 
-        for root_dir, dirs, files in os.walk(src):
+        def _walk_error(e: OSError) -> None:
+            nonlocal unlisted
+            unlisted += 1
+            cb(f"  ❌  CANNOT CHECK SOURCE FOLDER: {e.filename}  ({e.strerror or e})\n", "bad")
+
+        for root_dir, dirs, files in os.walk(src, onerror=_walk_error):
             if abort_event and abort_event.is_set():
                 break
-            dirs[:] = [d for d in dirs if d.casefold() not in skip_dirs_set]
+            dirs[:] = [
+                d for d in dirs
+                if not matches_dir_pattern(Path(root_dir) / d, skip_patterns)
+                and not is_link(Path(root_dir) / d)
+            ]
             for fname in files:
                 ext = Path(fname).suffix.lower().removeprefix(".")
-                if ext in blocked_exts_set or fname.startswith(INTERNAL_PREFIX):
-                    continue
                 src_file_path = Path(root_dir) / fname
+                if ext in blocked_exts or src_file_path == Path(src) / LOG_FILENAME:
+                    continue
                 try:
                     rel = src_file_path.relative_to(src)
                     dst_file_path = Path(dest) / rel
+                    if str(dst_file_path) in removed or is_link(src_file_path):
+                        continue
                     if not dst_file_path.exists():
                         missing_from_dest += 1
                         cb(f"  ❌  MISSING AT DESTINATION: {rel}\n", "bad")
                 except ValueError:
                     continue
 
-        if not pairs and missing_from_dest == 0:
+        if not pairs and missing_from_dest == 0 and unlisted == 0:
             cb("  No files to verify.\n", "dim")
             return 0, 0, missing_from_dest
 
@@ -163,11 +188,11 @@ class ParallelHashVerifier:
                     fail += 1
                     cb(f"  ❌  MISMATCH: {rel_display}\n", "bad")
 
-        tag = "good" if (fail == 0 and missing_from_dest == 0) else "bad"
+        tag = "good" if (fail == 0 and missing_from_dest == 0 and unlisted == 0) else "bad"
         total_hashed = ok + fail
         cb(
             f"  {total_hashed:,} files hashed → {ok:,} OK · {fail} mismatched · "
             f"{missing_from_dest} missing from destination · {destination_only} destination-only\n",
             tag,
         )
-        return ok, fail, missing_from_dest
+        return ok, fail + unlisted, missing_from_dest

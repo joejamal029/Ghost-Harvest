@@ -9,26 +9,45 @@ Checks:
   • Double-extension tricks — e.g. photo.jpg.exe
   • Extension ↔ magic mismatch — e.g. a .jpg with MZ header
   • ZIP/OLE document allowlisting — warns but does not purge
+  • Alternate data streams — flags payloads hidden behind a clean file
+
+Fails closed: anything that cannot be read is reported as ``unscanned``,
+never treated as clean.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import threading
+from collections import Counter
 from pathlib import Path
 from typing import Callable
 
 from .constants import (
+    ARCHIVE_DOC_EXTS,
+    DANGEROUS_EXTS,
     EXEC_SIGS,
     MAGIC_READ_SIZE,
     PLAIN_TEXT_EXTS,
     ZIP_DOC_EXTS,
     OLE_DOC_EXTS,
     SAFE_SCRIPT_EXTS,
-    INTERNAL_PREFIX,
+    NATIVE_EXEC_LABELS,
 )
+from .streams import list_alt_streams
 
 __all__ = ["PostCopyScanner", "is_exec_by_magic", "has_double_extension"]
+
+
+# Archive signatures, and the extension whose rule applies to numbered volumes
+# of a split archive (backup.r00, backup.7z.001).
+_ARCHIVE_LABELS = {
+    "ZIP Archive (DOCX/JAR/APK)": ".zip",
+    "RAR Archive": ".rar",
+    "7-Zip Archive": ".7z",
+}
+_VOLUME_EXT = re.compile(r"\.(r\d\d|\d{3})")
 
 
 # ── Low-level helpers ──────────────────────────────────────────────────────────
@@ -38,17 +57,13 @@ def is_exec_by_magic(path: Path) -> tuple[bool, str]:
     Read the first MAGIC_READ_SIZE bytes of *path* and test against EXEC_SIGS.
 
     Returns (True, label) on match, (False, "") otherwise.
+    Raises OSError if the file cannot be read; the caller must not assume it is clean.
     """
-    try:
-        with open(path, "rb") as f:
-            header = f.read(MAGIC_READ_SIZE)
-        for offset, sig, label in EXEC_SIGS:
-            if header[offset: offset + len(sig)] == sig:
-                return True, label
-    except PermissionError:
-        raise
-    except OSError:
-        pass
+    with open(path, "rb") as f:
+        header = f.read(MAGIC_READ_SIZE)
+    for offset, sig, label in EXEC_SIGS:
+        if header[offset: offset + len(sig)] == sig:
+            return True, label
     return False, ""
 
 
@@ -79,12 +94,15 @@ class PostCopyScanner:
             "path":   str,          # absolute path in destination
             "ext":    str,          # file extension (or "(none)")
             "reason": str,          # human-readable reason
-            "action": "purge"|"warn"
+            "action": "purge"|"warn"|"strip"|"unscanned",
+            "streams": list[str],  # "strip" entries only
         }
 
     *purge* → the file should be deleted from the destination.
     *warn*  → the file has a known-safe container extension; log a
               warning but leave it in place.
+    *strip* → the file is kept, but its alternate streams must be removed.
+    *unscanned* → the item could not be read, so nothing is known about it.
     """
 
     def __init__(
@@ -95,6 +113,8 @@ class PostCopyScanner:
         ole_doc_exts: set[str] | None = None,
         script_doc_exts: set[str] | None = None,
         scan_plain: bool = True,
+        allowed_exts: set[str] | None = None,
+        archive_exts: set[str] | None = None,
     ) -> None:
         self.blocked_exts = blocked_exts
         self.skip_dirs = {d.casefold() for d in (skip_dirs or set())}
@@ -102,8 +122,72 @@ class PostCopyScanner:
         self.ole_doc_exts = ole_doc_exts or OLE_DOC_EXTS
         self.script_doc_exts = script_doc_exts or SAFE_SCRIPT_EXTS
         self.scan_plain = scan_plain
+        self.allowed_exts = allowed_exts or set()
+        self.archive_exts = ARCHIVE_DOC_EXTS if archive_exts is None else archive_exts
 
     # ------------------------------------------------------------------ #
+
+    def _is_expected(self, label: str, ext: str) -> bool:
+        """True if a file with extension *ext* legitimately carries signature *label*."""
+        if label in _ARCHIVE_LABELS and _VOLUME_EXT.fullmatch(ext):
+            ext = _ARCHIVE_LABELS[label]
+        if label == "ZIP Archive (DOCX/JAR/APK)" and ext in self.zip_doc_exts:
+            return True
+        if label in ("RAR Archive", "7-Zip Archive") and ext in self.archive_exts:
+            return True
+        if label == "OLE Compound File (MSI/DOC)" and ext in self.ole_doc_exts:
+            return True
+        if label == "Script with Shebang (#!)" and ext in self.script_doc_exts:
+            return True
+        # Extensions the user unblocked. Native code only passes under an extension
+        # that is openly executable, so allowing .rar never admits a renamed .exe.
+        if ext not in self.allowed_exts:
+            return False
+        return label not in NATIVE_EXEC_LABELS or f"*{ext}" in DANGEROUS_EXTS
+
+    @staticmethod
+    def _unscanned(path: Path, err: OSError, cb: Callable[[str, str], None]) -> dict:
+        cb(f"  ⚠  NOT SCANNED: {path.name}  ({err.strerror or err})\n", "bad")
+        return {
+            "path":   str(path),
+            "ext":    path.suffix.lower() or "(none)",
+            "reason": f"UNSCANNED — could not be read: {err.strerror or err}",
+            "action": "unscanned",
+        }
+
+    def _inspect_streams(self, path: Path, cb: Callable[[str, str], None]) -> dict | None:
+        """Flag alternate data streams on a file or folder."""
+        try:
+            streams = list_alt_streams(path)
+        except OSError as e:
+            return self._unscanned(path, e, cb)
+        if not streams:
+            return None
+        listed = ", ".join(streams)
+        cb(f"  ⚠  {path.name}  →  hidden data stream(s): {listed}\n", "magic")
+        return {
+            "path":    str(path),
+            "ext":     path.suffix.lower() or "(none)",
+            "reason":  f"ALT_STREAM — hidden data stream(s): {listed}",
+            "action":  "strip",
+            "streams": streams,
+        }
+
+    def _inspect(self, path: Path, cb: Callable[[str, str], None]) -> list[dict]:
+        """Run every check on one file. Streams are moot if the file is purged."""
+        entry = self._inspect_file(path, cb)
+        if entry and entry["action"] != "warn":
+            return [entry]
+        return [e for e in (entry, self._inspect_streams(path, cb)) if e]
+
+    @staticmethod
+    def _report(flagged: list[dict], cb: Callable[[str, str], None]) -> None:
+        n = Counter(e["action"] for e in flagged)
+        cb(
+            f"  Scan done — {n['purge']} to purge · {n['strip']} with hidden streams · "
+            f"{n['warn']} warned · {n['unscanned']} not scanned\n",
+            "magic",
+        )
 
     def _inspect_file(self, path: Path, cb: Callable[[str, str], None]) -> dict | None:
         """Examine a single file against double-extension and magic byte signatures."""
@@ -133,12 +217,8 @@ class PostCopyScanner:
         # ── Magic-byte check ──────────────────────────────────
         try:
             hit, label = is_exec_by_magic(path)
-        except PermissionError:
-            cb(f"  ⚠  Permission denied – cannot scan: {fname}\n", "warn")
-            return None
         except OSError as e:
-            cb(f"  ⚠  I/O error reading {fname}: {e}\n", "warn")
-            return None
+            return self._unscanned(path, e, cb)
         if not hit:
             return None
 
@@ -146,15 +226,9 @@ class PostCopyScanner:
         action = "purge"
         reason = f"MAGIC_BYTE — {label}"
 
-        if label == "ZIP Archive (DOCX/JAR/APK)" and ext in self.zip_doc_exts:
+        if self._is_expected(label, ext):
             action = "warn"
-            reason = f"MAGIC_BYTE_WARN — {label} (safe doc ext {ext})"
-        elif label == "OLE Compound File (MSI/DOC)" and ext in self.ole_doc_exts:
-            action = "warn"
-            reason = f"MAGIC_BYTE_WARN — {label} (safe doc ext {ext})"
-        elif label == "Script with Shebang (#!)" and ext in self.script_doc_exts:
-            action = "warn"
-            reason = f"MAGIC_BYTE_WARN — {label} (safe script ext {ext})"
+            reason = f"MAGIC_BYTE_WARN — {label} (expected for {ext})"
 
         entry = {
             "path":   str(path),
@@ -181,18 +255,8 @@ class PostCopyScanner:
         if not path.is_file():
             return []
 
-        flagged: list[dict] = []
-        entry = self._inspect_file(path, cb)
-        if entry:
-            flagged.append(entry)
-
-        purge_count = sum(1 for e in flagged if e["action"] == "purge")
-        warn_count = sum(1 for e in flagged if e["action"] == "warn")
-        cb(
-            f"  Scan done — {purge_count} to purge · "
-            f"{warn_count} warned · {len(flagged)} total flagged\n",
-            "magic",
-        )
+        flagged = self._inspect(path, cb)
+        self._report(flagged, cb)
         return flagged
 
     def scan_directory(
@@ -200,10 +264,13 @@ class PostCopyScanner:
         directory: str,
         callback: Callable[[str, str], None] | None = None,
         abort_event: threading.Event | None = None,
+        ignore: set[str] | None = None,
     ) -> list[dict]:
         """
         Walk *directory* and return a list of flagged items.
         If *directory* points directly to a single file, scans that file.
+
+        *ignore* holds paths that did not come from this migration.
         """
         if Path(directory).is_file():
             return self.scan_file(directory, callback=callback)
@@ -213,30 +280,29 @@ class PostCopyScanner:
 
         cb(f"\n🔬  Post-copy scan: {directory}\n", "magic")
 
-        for root_dir, dirs, files in os.walk(directory):
+        def _walk_error(e: OSError) -> None:
+            flagged.append(self._unscanned(Path(e.filename or directory), e, cb))
+
+        for root_dir, dirs, files in os.walk(directory, onerror=_walk_error):
             if abort_event and abort_event.is_set():
                 cb("  🛑  Scan cancelled by user.\n", "warn")
                 break
             # Skip bloat / system dirs even inside destination (case-folded comparison)
             dirs[:] = [d for d in dirs if d.casefold() not in self.skip_dirs]
 
+            folder_entry = self._inspect_streams(Path(root_dir), cb)
+            if folder_entry:
+                flagged.append(folder_entry)
+
             for fname in files:
                 if abort_event and abort_event.is_set():
                     break
-                # Skip GhostHarvest's own output files and manifest file
-                if fname.startswith(INTERNAL_PREFIX) or fname == "_BLOCKED.txt":
-                    continue
-
+                # No exemption by name: GhostHarvest's own log is plain text and
+                # passes, while malware could borrow any name exempted here.
                 path = Path(root_dir) / fname
-                entry = self._inspect_file(path, cb)
-                if entry:
-                    flagged.append(entry)
+                if ignore and str(path) in ignore:
+                    continue
+                flagged.extend(self._inspect(path, cb))
 
-        purge_count = sum(1 for e in flagged if e["action"] == "purge")
-        warn_count = sum(1 for e in flagged if e["action"] == "warn")
-        cb(
-            f"  Scan done — {purge_count} to purge · "
-            f"{warn_count} warned · {len(flagged)} total flagged\n",
-            "magic",
-        )
+        self._report(flagged, cb)
         return flagged

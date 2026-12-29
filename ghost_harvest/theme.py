@@ -4,6 +4,8 @@ GhostHarvest v2.1 — Catppuccin Mocha theme.
 Provides colour constants and a function to configure ttk styling.
 """
 
+from __future__ import annotations
+
 import tkinter as tk
 from tkinter import ttk
 
@@ -21,6 +23,19 @@ GREEN   = "#a6e3a1"
 RED     = "#f38ba8"
 YELLOW  = "#f9e2af"
 MAUVE   = "#cba6f7"
+
+
+def _tick_box(root: tk.Tk, *, ticked: bool) -> tk.PhotoImage:
+    """Draw a 16 px tick box; clam's own shows an ×, which reads as 'off'."""
+    size = 16
+    img = tk.PhotoImage(master=root, width=size + 6, height=size)  # 6 px gap before the label
+    img.put(ACCENT if ticked else SUBTEXT, to=(0, 0, size, size))
+    if not ticked:
+        img.put(SURFACE, to=(2, 2, size - 2, size - 2))
+        return img
+    for x, y in [(3, 7), (4, 8), (5, 9), (6, 10), (7, 9), (8, 8), (9, 7), (10, 6), (11, 5), (12, 4)]:
+        img.put(BG, to=(x, y, x + 1, y + 3))
+    return img
 
 
 def apply_theme(root: tk.Tk) -> None:
@@ -43,9 +58,18 @@ def apply_theme(root: tk.Tk) -> None:
 
     # Checkbuttons
     s.configure("TCheckbutton",  background=BG, foreground=TEXT,
-                font=("Segoe UI", 10), focuscolor=BG)
+                font=("Segoe UI", 10), focuscolor=ACCENT)
     s.map("TCheckbutton",
           background=[("active", BG)], foreground=[("active", TEXT)])
+    off, on = _tick_box(root, ticked=False), _tick_box(root, ticked=True)
+    setattr(root, "_tick_images", (off, on))  # Tk drops images Python no longer references
+    s.element_create("Tick.indicator", "image", off, ("selected", on))
+    s.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+        ("Tick.indicator", {"side": "left", "sticky": ""}),
+        ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
+            ("Checkbutton.label", {"sticky": "nswe"}),
+        ]}),
+    ]})])
 
     # Entries
     s.configure("TEntry", fieldbackground=SURFACE, foreground=TEXT,

@@ -9,6 +9,7 @@ verification, and a blocked-file manifest.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,11 +19,12 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from .command import build_args, build_display_cmd
-from .constants import BLOAT_DIRS, DANGEROUS_EXTS, ZIP_DOC_EXTS, OLE_DOC_EXTS, SAFE_SCRIPT_EXTS, ROBOCOPY_SUCCESS_CODES
+from .command import build_args, build_display_cmd, split_exclusions
+from .constants import ARCHIVE_DOC_EXTS, BLOAT_DIRS, DANGEROUS_EXTS, ZIP_DOC_EXTS, OLE_DOC_EXTS, SAFE_SCRIPT_EXTS, ROBOCOPY_SUCCESS_CODES, LOG_FILENAME
 from .hasher import ParallelHashVerifier
 from .manifest import write_manifest
-from .utils import format_size, is_file_path, strip_ansi
+from .streams import remove_alt_streams
+from .utils import enable_backup_privilege, force_delete, format_size, is_file_path, strip_ansi
 from .scanner import PostCopyScanner
 from .rules import RulesConfig
 from .settings_dialog import SettingsDialog
@@ -51,6 +53,7 @@ class GhostHarvest(tk.Tk):
         self.threads_var = tk.IntVar(value=16)
         self.block_exts  = tk.BooleanVar(value=True)
         self.skip_bloat  = tk.BooleanVar(value=True)
+        self.keep_archives = tk.BooleanVar(value=True)
         self.restartable = tk.BooleanVar(value=True)
         self.dry_run     = tk.BooleanVar(value=False)
         self.magic_scan  = tk.BooleanVar(value=True)
@@ -94,7 +97,7 @@ class GhostHarvest(tk.Tk):
             text="   v2.1  ·  Surgical migration from infected drives",
             style="Dim.TLabel",
         ).pack(side="left", pady=(7, 0))
-        ttk.Separator(root).pack(fill="x", pady=(8, 12))
+        ttk.Separator(root).pack(fill="x", pady=(6, 8))
 
         # ── Source queue ──────────────────────────────────────────────
         qh = ttk.Frame(root)
@@ -144,12 +147,12 @@ class GhostHarvest(tk.Tk):
             ttk.Button(ctrl, text=label, width=3, command=cmd).pack(pady=(0, 3))
 
         # ── Destination ───────────────────────────────────────────────
-        ttk.Separator(root).pack(fill="x", pady=12)
+        ttk.Separator(root).pack(fill="x", pady=7)
         self._path_row(root, "Destination:", self.dest_var, self._browse_dest)
         self.space_lbl = ttk.Label(root, text="", style="Dim.TLabel")
         self.space_lbl.pack(anchor="w", pady=(3, 0))
         self.dest_var.trace_add("write", lambda *_: self._update_space())
-        ttk.Separator(root).pack(fill="x", pady=12)
+        ttk.Separator(root).pack(fill="x", pady=7)
 
         # ── Filters ───────────────────────────────────────────────────
         flt_hdr = ttk.Frame(root)
@@ -160,8 +163,9 @@ class GhostHarvest(tk.Tk):
         self.rules_badge_lbl.pack(side="left", padx=(12, 0))
 
         ttk.Button(
-            flt_hdr, text="⚙  Rules & Settings…", command=self._open_settings
+            flt_hdr, text="⚙  Choose what to keep or block…", command=self._open_settings
         ).pack(side="right")
+        self.bind("<Control-comma>", lambda _: self._open_settings())
         ttk.Checkbutton(
             root,
             text="🛡  Block dangerous executables  "
@@ -177,16 +181,23 @@ class GhostHarvest(tk.Tk):
             command=self._debounced_refresh,
         ).pack(anchor="w", pady=2)
 
+        ttk.Checkbutton(
+            root,
+            text="📦  Keep compressed archives  (.zip .rar .7z — contents are not checked, scan before opening)",
+            variable=self.keep_archives,
+            command=self._on_archives_toggled,
+        ).pack(anchor="w", pady=2)
+
         xd = ttk.Frame(root)
         xd.pack(fill="x", pady=(6, 0))
         ttk.Label(
-            xd, text="Extra folder exclusions (space-separated):",
+            xd, text="Also skip these folders  (e.g. Temp, \"Old Backups\"):",
             style="Dim.TLabel",
-        ).pack(anchor="w")
+        ).pack(side="left", padx=(0, 8))
         self.custom_xd = ttk.Entry(xd, font=("Consolas", 10))
-        self.custom_xd.pack(fill="x", pady=(3, 0), ipady=4)
+        self.custom_xd.pack(side="left", fill="x", expand=True, ipady=3)
         self.custom_xd.bind("<KeyRelease>", lambda _: self._debounced_refresh())
-        ttk.Separator(root).pack(fill="x", pady=12)
+        ttk.Separator(root).pack(fill="x", pady=7)
 
         # ── Settings ──────────────────────────────────────────────────
         ttk.Label(root, text="Settings", style="H2.TLabel").pack(anchor="w", pady=(0, 6))
@@ -224,7 +235,7 @@ class GhostHarvest(tk.Tk):
                 command=cmd,
             ).pack(side="left", padx=(0, 14))
 
-        ttk.Separator(root).pack(fill="x", pady=12)
+        ttk.Separator(root).pack(fill="x", pady=7)
 
         # ── Command preview ───────────────────────────────────────────
         ph = ttk.Frame(root)
@@ -324,23 +335,19 @@ class GhostHarvest(tk.Tk):
         self._update_rules_badge()
         self._refresh_preview()
 
-    def _update_rules_badge(self) -> None:
-        if self.rules.has_overrides():
-            allowed, extra_exts, extra_dirs = self.rules.override_counts()
-            parts: list[str] = []
-            if allowed:
-                parts.append(f"+{allowed} unblocked")
-            if extra_exts:
-                parts.append(f"+{extra_exts} blocked exts")
-            if extra_dirs:
-                parts.append(f"+{extra_dirs} blocked dirs")
-            txt = f"⚙  Active Overrides: {', '.join(parts)}"
-            if self.rules.is_persistent:
-                txt += " (Saved)"
-            self.rules_badge_lbl.config(text=txt)
-        else:
-            self.rules_badge_lbl.config(text="")
+    def _on_archives_toggled(self) -> None:
+        """Shortcut on the main window for the archives choice in the settings dialog."""
+        kept, keep, block = self.rules.to_choices()
+        kept = kept | {"archives"} if self.keep_archives.get() else kept - {"archives"}
+        self._on_rules_applied(RulesConfig.from_choices(kept, keep, block, self.rules.extra_blocked_dirs))
 
+    def _update_rules_badge(self) -> None:
+        self.keep_archives.set("archives" in self.rules.to_choices()[0])
+        summary = self.rules.describe()
+        if len(summary) > 70:
+            summary = summary[:69] + "…"
+        saved = " (saved)" if summary and self.rules.is_persistent else ""
+        self.rules_badge_lbl.config(text=summary + saved)
 
     # ══════════════════════════════════════════════════════════════════
     # QUEUE MANAGEMENT
@@ -471,7 +478,10 @@ class GhostHarvest(tk.Tk):
         )
         self.q_count_lbl.config(text=label)
 
-        cmd = build_display_cmd(self._current_args())
+        try:
+            cmd = build_display_cmd(self._current_args())
+        except ValueError as e:  # e.g. a quote still being typed
+            cmd = f"⚠  {e}"
         self.cmd_box.config(state="normal")
         self.cmd_box.delete("1.0", "end")
         self.cmd_box.insert("1.0", cmd)
@@ -483,7 +493,31 @@ class GhostHarvest(tk.Tk):
             self.after_cancel(self._refresh_timer)
         self._refresh_timer = self.after(200, self._refresh_preview)
 
+    def _exclusions_ok(self) -> bool:
+        """Report an unparsable exclusions field before anything runs with it."""
+        try:
+            split_exclusions(self.custom_xd.get())
+            return True
+        except ValueError as e:
+            messagebox.showwarning("Folder Exclusions", str(e))
+            return False
+
+    @staticmethod
+    def _targets(src: str, dest: str) -> tuple[str, str]:
+        """
+        Return ``(robocopy destination folder, path to scan)`` for a queued item.
+
+        Folders land in ``dest\\<name>``; single files land directly in ``dest``.
+        """
+        p = Path(src)
+        if is_file_path(src):
+            return dest, str(Path(dest) / p.name)
+        folder = str(Path(dest) / (p.name or p.drive.replace(":", "").strip()))
+        return folder, folder
+
     def _copy_cmd(self) -> None:
+        if not self._exclusions_ok():
+            return
         self.clipboard_clear()
         self.clipboard_append(build_display_cmd(self._current_args()))
         self._log("📋  Command copied to clipboard\n", "info")
@@ -513,16 +547,8 @@ class GhostHarvest(tk.Tk):
             "scan_plain": self.scan_plain.get(),
         }
 
-        extra = settings.get("custom_xd", "").strip()
-        if extra:
-            import shlex
-            try:
-                parsed_tokens = shlex.split(extra)
-                for p in parsed_tokens:
-                    if " " in p:
-                        self._log(f"⚠  Warning: custom exclusion '{p}' contains a space – robocopy may not exclude it correctly.\n", "warn")
-            except ValueError:
-                self._log("⚠  Error: Mismatched quote boundaries identified in custom folder exclusions.\n", "warn")
+        if not self._exclusions_ok():
+            return
 
         self._log("\n🔍  Pre-flight scan running…\n", "info")
         self._set_status("Pre-flight…", ACCENT)
@@ -530,16 +556,13 @@ class GhostHarvest(tk.Tk):
         threading.Thread(target=self._thread_preflight, args=(settings,), daemon=True).start()
 
     def _thread_preflight(self, settings: dict[str, Any]) -> None:
-        total_files = total_bytes = skipped = 0
+        total_files = total_bytes = to_copy = 0
         dest = settings["dest"]
 
         for src in settings["queue"]:
-            if is_file_path(src):
-                dst = dest
-            else:
-                src_name = Path(src).name or Path(src).drive.replace(":", "").strip()
-                dst = str(Path(dest) / src_name)
+            dst, _ = self._targets(src, dest)
             args = self._current_args(src=src, dst=dst, settings=settings)
+            args.append("/BYTES")  # exact byte counts instead of rounded "1.2 m"
 
             try:
                 proc = subprocess.Popen(
@@ -552,35 +575,23 @@ class GhostHarvest(tk.Tk):
                     creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
                 )
 
-                summary: dict[str, str] = {}
+                lines: list[str] = []
                 if proc.stdout:
                     for line in proc.stdout:
                         clean_line = strip_ansi(line)
+                        lines.append(clean_line)
                         if self._alive:
                             self.after(0, self._log, clean_line)
-                        if ":" not in clean_line:
-                            continue
-                        label, payload = clean_line.split(":", 1)
-                        key = label.strip().lower()
-                        if key in {"dirs", "files", "bytes"}:
-                            summary[key] = payload.strip()
+                    proc.stdout.close()
                 proc.wait()
 
-                # Safely extract metrics
-                files_line = summary.get("files")
-                if files_line:
-                    parts = files_line.split()
-                    if len(parts) >= 3:
-                        try:
-                            total_files += int(parts[0].replace(",", ""))
-                            skipped += int(parts[2].replace(",", ""))
-                        except (ValueError, IndexError):
-                            if self._alive:
-                                self.after(0, self._log, "  ⚠  Could not parse file counts from robocopy output.\n", "warn")
-
-                bytes_line = summary.get("bytes")
-                if bytes_line:
-                    total_bytes += self._parse_robocopy_bytes(f"Bytes: {bytes_line}")
+                totals = self._parse_robocopy_summary(lines)
+                if totals:
+                    total_files += totals[0]
+                    to_copy += totals[1]
+                    total_bytes += totals[2]
+                elif self._alive:
+                    self.after(0, self._log, f"  ⚠  No totals from robocopy for {src}\n", "warn")
             except OSError as e:
                 if self._alive:
                     self.after(0, self._log, f"  Error on {src}: {e}\n", "bad")
@@ -593,68 +604,34 @@ class GhostHarvest(tk.Tk):
             f"{'─' * 52}\n"
             f"  Items queued     :  {len(settings['queue'])}\n"
             f"  Total files found:  {total_files:,}\n"
-            f"  Files to copy    :  {max(0, total_files - skipped):,}\n"
+            f"  Files to copy    :  {to_copy:,}\n"
             f"  Estimated size   :  {size_str}\n"
-            f"  Already at dest  :  {skipped:,}  (will be skipped)\n"
+            f"  Skipped          :  {total_files - to_copy:,}  (blocked or already at destination)\n"
             f"{'─' * 52}\n\n"
         )
         if self._alive:
             self.after(0, self._log, summary_text, "info")
             self.after(
                 0, self._set_status,
-                f"Pre-flight done — {max(0, total_files - skipped):,} files to copy · {size_str}", GREEN,
+                f"Pre-flight done — {to_copy:,} files to copy · {size_str}", GREEN,
             )
             self.after(0, self.progress.stop)
 
     @staticmethod
-    def _parse_robocopy_bytes(line: str) -> int:
+    def _parse_robocopy_summary(lines: list[str]) -> tuple[int, int, int] | None:
         """
-        Parse a robocopy summary 'Bytes' line, handling thousand separators,
-        decimal commas, suffixed multipliers (k, m, g, t), and various locale formats.
+        Return ``(files found, files to copy, bytes to copy)`` from robocopy output.
+
+        Robocopy ends with Dirs, Files and Bytes rows, each holding six numbers:
+        Total, Copied, Skipped, Mismatch, FAILED, Extras. The labels are translated on
+        non-English Windows, so rows are recognised by shape and order, not by name.
+        Needs /BYTES, which makes every column a plain integer.
         """
-        import re
-        line = line.lower().strip()
-        mult_map = {'k': 1024, 'm': 1024 ** 2, 'g': 1024 ** 3, 't': 1024 ** 4}
-        # Extract suffix if present
-        suffix = None
-        for s in mult_map:
-            if line.endswith(f' {s}'):
-                suffix = s
-                line = line[:-(len(s)+1)].strip()
-                break
-        # Remove all non-numeric characters except decimal points and commas
-        numeric_part = re.sub(r'[^\d,\.]', '', line)
-        if not numeric_part:
-            return 0
-        # Detect decimal separator: if both comma and dot exist, the last one wins
-        decimal_sep = None
-        if '.' in numeric_part and ',' in numeric_part:
-            last_dot = numeric_part.rfind('.')
-            last_comma = numeric_part.rfind(',')
-            decimal_sep = ',' if last_comma > last_dot else '.'
-        elif '.' in numeric_part:
-            decimal_sep = '.'
-        elif ',' in numeric_part:
-            # A comma is only a decimal separator if it appears exactly once and near the end
-            if numeric_part.count(',') == 1:
-                comma_idx = numeric_part.rfind(',')
-                if len(numeric_part) - comma_idx - 1 in (1, 2):
-                    decimal_sep = ','
-        # Remove thousand separators and replace decimal separator with dot
-        if decimal_sep == ',':
-            numeric_part = numeric_part.replace('.', '')
-            numeric_part = numeric_part.replace(',', '.')
-        elif decimal_sep == '.':
-            numeric_part = numeric_part.replace(',', '')
-        else:
-            numeric_part = numeric_part.replace(',', '').replace('.', '')
-        try:
-            value = float(numeric_part)
-        except ValueError:
-            return 0
-        if suffix:
-            value *= mult_map[suffix]
-        return int(value)
+        rows = [m.groups() for ln in lines if (m := re.search(r":" + r"\s+(\d+)" * 6 + r"\s*$", ln))]
+        if len(rows) < 3:
+            return None
+        files, size = rows[-2], rows[-1]
+        return int(files[0]), int(files[1]), int(size[1])
 
     # ══════════════════════════════════════════════════════════════════
     # RUN / STOP
@@ -706,17 +683,22 @@ class GhostHarvest(tk.Tk):
                     self._finish()
                     return
 
-        # Check custom XD spaces (BUG-006 / BUG-011)
-        extra = settings.get("custom_xd", "").strip()
-        if extra:
-            import shlex
-            try:
-                parsed_tokens = shlex.split(extra)
-                for p in parsed_tokens:
-                    if " " in p:
-                        self._log(f"⚠  Warning: custom exclusion '{p}' contains a space – robocopy may not exclude it correctly.\n", "warn")
-            except ValueError:
-                self._log("⚠  Error: Mismatched quote boundaries identified in custom folder exclusions.\n", "warn")
+        # Two sources that land on the same path would silently overwrite each other
+        claimed: dict[str, str] = {}
+        for src in settings["queue"]:
+            key = os.path.normcase(self._targets(src, dest)[1])
+            if key in claimed:
+                self._log(
+                    f"⚠  '{claimed[key]}' and '{src}' would both be written to '{key}' and overwrite "
+                    "each other. Migrate them separately, to different destinations. Aborted.\n",
+                    "bad",
+                )
+                self._set_status("⚠  Name clash in queue — nothing was copied.", YELLOW)
+                return
+            claimed[key] = src
+
+        if not self._exclusions_ok():
+            return
 
         n = len(settings["queue"])
         mode = "DRY RUN  (no files written)" if settings["dry_run"] else "LIVE COPY"
@@ -738,7 +720,8 @@ class GhostHarvest(tk.Tk):
         ):
             return
 
-        os.makedirs(dest, exist_ok=True)
+        if not settings["dry_run"]:
+            os.makedirs(dest, exist_ok=True)
         self.running = True
         self.abort_event.clear()
         self.run_btn.config(text="⬛  STOP", style="Stop.TButton")
@@ -751,20 +734,69 @@ class GhostHarvest(tk.Tk):
         self._log(f"   {n} item(s)  →  {dest}\n", "dim")
         self._log(f"{'═' * 58}\n", "dim")
 
-        threading.Thread(target=self._pipeline, args=(settings,), daemon=True).start()
+        threading.Thread(target=self._run_pipeline, args=(settings,), daemon=True).start()
 
     # ══════════════════════════════════════════════════════════════════
     # PIPELINE  (runs on a background thread)
     # ══════════════════════════════════════════════════════════════════
 
+    def _run_pipeline(self, settings: dict[str, Any]) -> None:
+        """Run the pipeline; an unexpected error must never leave the UI stuck on 'Running…'."""
+        try:
+            if settings["restartable"]:
+                enable_backup_privilege()  # verify what /ZB lets robocopy copy
+            self._pipeline(settings)
+        except Exception as exc:
+            if self._alive:
+                self.after(
+                    0, self._log,
+                    f"\n❌  Stopped by an unexpected error: {type(exc).__name__}: {exc}\n"
+                    "   Files already copied may not have been scanned. Do not open them.\n", "bad",
+                )
+                self.after(0, self._set_status, "❌  Migration failed — check log.", RED)
+                self.after(0, self._finish)
+
+    @staticmethod
+    def _unrelated_files(src: str, folder: str) -> set[str]:
+        """Files already in the destination with no counterpart in *src*; not ours to delete."""
+        found: set[str] = set()
+        for root_dir, _dirs, files in os.walk(folder):
+            for name in files:
+                path = os.path.join(root_dir, name)
+                try:
+                    os.lstat(os.path.join(src, os.path.relpath(path, folder)))
+                except (FileNotFoundError, NotADirectoryError):
+                    found.add(str(Path(path)))
+                except OSError:
+                    pass  # cannot tell, so treat it as ours and scan it
+        return found
+
+    @staticmethod
+    def _apply_scan_action(item: dict) -> bool:
+        """Carry out a scanner verdict. Returns False if a risk is left in the destination."""
+        path = Path(item["path"])
+        try:
+            if item["action"] == "purge":
+                force_delete(path)
+            elif item["action"] == "strip":
+                remove_alt_streams(path, item["streams"])
+        except OSError as e:
+            item["reason"] += f"  ({item['action']} FAILED: {e.strerror or e})"
+            item["action"] = "failed"
+        return item["action"] not in ("failed", "unscanned")
+
     def _pipeline(self, settings: dict[str, Any]) -> None:
         manifest: list[dict] = []
         all_ok = True
         stats = {
+            "blocked_ext": 0,
             "blocked_magic": 0,
+            "streams": 0,
+            "unresolved": 0,
             "warned": 0,
             "hash_ok": 0,
             "hash_fail": 0,
+            "missing": 0,
             "double_ext": 0,
         }
         dest = settings["dest"]
@@ -777,6 +809,8 @@ class GhostHarvest(tk.Tk):
             zip_doc_exts_set = rules.get_effective_zip_doc_exts()
             ole_doc_exts_set = rules.get_effective_ole_doc_exts()
             script_doc_exts_set = rules.get_effective_script_exts()
+            allowed_exts_set = rules.allowed_exts
+            archive_exts_set = rules.get_effective_archive_exts()
         else:
             blocked_exts_set = {
                 e.removeprefix("*.").lower() for e in DANGEROUS_EXTS
@@ -785,6 +819,12 @@ class GhostHarvest(tk.Tk):
             zip_doc_exts_set = ZIP_DOC_EXTS
             ole_doc_exts_set = OLE_DOC_EXTS
             script_doc_exts_set = SAFE_SCRIPT_EXTS
+            allowed_exts_set = set()
+            archive_exts_set = ARCHIVE_DOC_EXTS
+
+        # What robocopy is told to leave behind, so verification does not call it missing
+        excluded_dirs = [*skip_dirs_set, *split_exclusions(settings["custom_xd"])]
+        excluded_exts = blocked_exts_set if settings["block_exts"] else set()
 
         for i, src in enumerate(settings["queue"], 1):
             if self.abort_event.is_set():
@@ -793,16 +833,13 @@ class GhostHarvest(tk.Tk):
             is_file = is_file_path(src)
             src_path = Path(src)
 
-            if is_file:
-                folder_dest = dest
-                scan_target = str(Path(dest) / src_path.name)
-                header_title = f"File: {src_path.name}"
-            else:
-                src_name = src_path.name or src_path.drive.replace(":", "").strip()
-                folder_dest = str(Path(dest) / src_name)
-                scan_target = folder_dest
+            folder_dest, scan_target = self._targets(src, dest)
+            header_title = f"File: {src_path.name}" if is_file else f"Folder: {src}"
+            unrelated: set[str] = set()
+            if not is_file and not settings["dry_run"]:
+                unrelated = self._unrelated_files(src, folder_dest)
+                unrelated.discard(str(Path(folder_dest) / LOG_FILENAME))
                 os.makedirs(folder_dest, exist_ok=True)
-                header_title = f"Folder: {src}"
 
             if self._alive:
                 self.after(
@@ -810,6 +847,23 @@ class GhostHarvest(tk.Tk):
                     f"\n{'─' * 58}\n  [{i}/{len(settings['queue'])}]  {header_title}\n{'─' * 58}\n",
                     "info",
                 )
+
+            if unrelated and self._alive:
+                self.after(
+                    0, self._log,
+                    f"  ℹ  {len(unrelated)} file(s) already in the destination are not from this "
+                    "source; they are left alone and not scanned.\n", "warn",
+                )
+
+            if is_file and src_path.suffix.lower().removeprefix(".") in excluded_exts:
+                stats["blocked_ext"] += 1
+                manifest.append({
+                    "path": src, "ext": src_path.suffix.lower(),
+                    "reason": "EXTENSION — on the blocked list, not copied", "action": "blocked",
+                })
+                if self._alive:
+                    self.after(0, self._log, f"  🛡  Blocked by extension, not copied: {src_path.name}\n", "warn")
+                continue
 
             # ── Step 1: Robocopy ──────────────────────────────────────
             args = self._current_args(src=src, dst=folder_dest, settings=settings)
@@ -821,7 +875,7 @@ class GhostHarvest(tk.Tk):
             log_file = None
             if settings.get("save_log") and not settings.get("dry_run"):
                 try:
-                    log_path = Path(folder_dest) / "_GhostHarvest_log.txt"
+                    log_path = Path(folder_dest) / LOG_FILENAME
                     log_file = open(log_path, "a", encoding="utf-8", errors="replace")
                 except OSError as log_err:
                     if self._alive:
@@ -850,6 +904,7 @@ class GhostHarvest(tk.Tk):
                         if self.abort_event.is_set():
                             self.process.kill()
                             break
+                    self.process.stdout.close()
                 self.process.wait()
                 rc = self.process.returncode
 
@@ -878,7 +933,10 @@ class GhostHarvest(tk.Tk):
                     self.process = None
 
             # ── Step 2: Post-copy magic scan (Q3 — destination only) ─
-            if rc is not None and rc in ROBOCOPY_SUCCESS_CODES and settings["magic_scan"] and not settings["dry_run"] and not self.abort_event.is_set():
+            # Runs even after a robocopy error: one unreadable file sets exit code 8,
+            # yet everything else was copied and still has to be checked.
+            removed: set[str] = set()
+            if rc is not None and settings["magic_scan"] and not settings["dry_run"] and not self.abort_event.is_set():
                 def _scan_cb(msg: str, tag: str) -> None:
                     if self._alive:
                         self.after(0, self._log, msg, tag)
@@ -890,52 +948,36 @@ class GhostHarvest(tk.Tk):
                     ole_doc_exts=ole_doc_exts_set,
                     script_doc_exts=script_doc_exts_set,
                     scan_plain=settings["scan_plain"],
+                    allowed_exts=allowed_exts_set,
+                    archive_exts=archive_exts_set,
                 )
                 flagged = scanner.scan_directory(
                     scan_target,
                     callback=_scan_cb,
                     abort_event=self.abort_event,
+                    ignore=unrelated,
                 )
 
-                # Purge or warn
-                purged = 0
+                # Purge, strip or warn
                 for item in flagged:
                     manifest.append(item)
-                    if item["action"] == "purge":
-                        try:
-                            p = Path(item["path"])
-                            if p.exists():
-                                p.unlink()
-                                purged += 1
-                                if self._alive:
-                                    self.after(
-                                        0, self._log,
-                                        f"  🗑  Purged: {p.name}\n", "warn",
-                                    )
-                                if "DOUBLE_EXT" in item["reason"]:
-                                    stats["double_ext"] += 1
-                                else:
-                                    stats["blocked_magic"] += 1
-                        except OSError as e:
-                            if self._alive:
-                                self.after(
-                                    0, self._log,
-                                    f"  ⚠  Could not purge {Path(item['path']).name}: {e}\n",
-                                    "bad",
-                                )
-                    elif item["action"] == "warn":
+                    name = Path(item["path"]).name
+                    if not self._apply_scan_action(item):
+                        stats["unresolved"] += 1
+                        all_ok = False
+                        _scan_cb(f"  ❌  STILL IN DESTINATION: {name} — {item['reason']}\n", "bad")
+                    elif item["action"] == "purge":
+                        removed.add(item["path"])
+                        stats["double_ext" if "DOUBLE_EXT" in item["reason"] else "blocked_magic"] += 1
+                        _scan_cb(f"  🗑  Purged: {name}\n", "warn")
+                    elif item["action"] == "strip":
+                        stats["streams"] += 1
+                        _scan_cb(f"  ✂  Hidden stream removed from: {name}\n", "warn")
+                    else:
                         stats["warned"] += 1
 
-                if purged:
-                    if self._alive:
-                        self.after(
-                            0, self._log,
-                            f"  Purged {purged} suspicious file(s) from destination\n",
-                            "warn",
-                        )
-
             # ── Step 3: SHA-256 verification (parallelised) ──────────
-            if rc is not None and rc in ROBOCOPY_SUCCESS_CODES and settings["hash_verify"] and not settings["dry_run"] and not self.abort_event.is_set():
+            if rc is not None and settings["hash_verify"] and not settings["dry_run"] and not self.abort_event.is_set():
                 def _hash_cb(msg: str, tag: str) -> None:
                     if self._alive:
                         self.after(0, self._log, msg, tag)
@@ -943,14 +985,18 @@ class GhostHarvest(tk.Tk):
                 verifier = ParallelHashVerifier(
                     max_workers=settings["threads"],
                 )
-                ok, fail, _missing = verifier.verify(
+                ok, fail, missing = verifier.verify(
                     src, scan_target,
                     callback=_hash_cb,
                     abort_event=self.abort_event,
+                    blocked_exts=excluded_exts,
+                    skip_dirs=excluded_dirs,
+                    removed=removed,
                 )
                 stats["hash_ok"] += ok
                 stats["hash_fail"] += fail
-                if fail > 0:
+                stats["missing"] += missing
+                if fail or missing:
                     all_ok = False
 
         # ── Step 4: Write blocked manifest ────────────────────────────
@@ -977,24 +1023,37 @@ class GhostHarvest(tk.Tk):
                 f"  SECURITY SUMMARY\n"
                 f"{'═' * 58}\n"
                 f"  Blocked by magic bytes   :  {stats['blocked_magic']}\n"
+                f"  Blocked queued files     :  {stats['blocked_ext']}\n"
+                f"  Hidden streams removed   :  {stats['streams']}\n"
+                f"  UNRESOLVED (see manifest):  {stats['unresolved']}\n"
                 f"  Double-extension purged  :  {stats['double_ext']}\n"
                 f"  Archive warnings         :  {stats['warned']}\n"
                 f"  SHA-256 verified OK      :  {stats['hash_ok']:,}\n"
                 f"  SHA-256 mismatches       :  {stats['hash_fail']}\n"
+                f"  Missing from destination :  {stats['missing']}\n"
                 f"{'═' * 58}\n\n"
             )
-            tag = "good" if stats["hash_fail"] == 0 and stats["blocked_magic"] == 0 and stats["double_ext"] == 0 else "warn"
+            clean = all_ok and not (stats["blocked_magic"] or stats["double_ext"] or stats["streams"])
+            tag = "good" if clean else "warn"
             if self._alive:
                 self.after(0, self._log, summary, tag)
 
         # ── Final status ──────────────────────────────────────────────
         if self._alive:
             if self.abort_event.is_set():
+                if not settings["dry_run"]:
+                    self.after(
+                        0, self._log,
+                        "\n⚠  Stopped early: files already copied may not have been scanned. "
+                        "Run again before opening them.\n", "bad",
+                    )
                 self.after(0, self._set_status, "⬛  Stopped by user.", SUBTEXT)
+            elif settings["dry_run"] and all_ok:
+                self.after(0, self._set_status, "✅  Dry run complete — nothing was copied.", GREEN)
             elif all_ok:
                 self.after(
                     0, self._log,
-                    f"\n{'═' * 58}\n✅  All folders migrated successfully.\n{'═' * 58}\n",
+                    f"\n{'═' * 58}\n✅  All items migrated successfully.\n{'═' * 58}\n",
                     "good",
                 )
                 self.after(0, self._set_status, "✅  Migration complete.", GREEN)

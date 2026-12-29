@@ -8,7 +8,7 @@ Two functions:
 
 from __future__ import annotations
 
-import shlex
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,7 +18,19 @@ from .utils import is_file_path
 if TYPE_CHECKING:
     from .rules import RulesConfig
 
-__all__ = ["build_args", "build_display_cmd"]
+__all__ = ["build_args", "build_display_cmd", "split_exclusions"]
+
+
+def split_exclusions(text: str) -> list[str]:
+    """
+    Split a typed list of folders on commas or spaces, honouring double quotes.
+
+    Backslashes are literal, unlike shlex.split(), which would turn
+    ``E:\\Old\\Temp`` into ``E:OldTemp``. Raises ValueError on an unclosed quote.
+    """
+    if text.count('"') % 2:
+        raise ValueError("A folder name is missing its closing quote.")
+    return [quoted or bare for quoted, bare in re.findall(r'"([^"]+)"|([^\s",]+)', text)]
 
 
 def _normalize_path(p: str) -> str:
@@ -87,7 +99,7 @@ def build_args(
         args.append("/E")  # recurse including empty dirs
 
     args.extend([
-        "/COPY:DAT",        # Data + Attributes + Timestamps (no ADS)
+        "/COPY:DAT",        # Data + Attributes + Timestamps (ADS removed by scanner)
         f"/MT:{threads}",   # multi-threaded
     ])
 
@@ -95,6 +107,10 @@ def build_args(
         args.append("/ZB")  # restartable → backup mode fallback
 
     args.extend(["/R:2", "/W:5"])  # retries / wait
+
+    # No percentage display. Not cosmetic: with it on, /ZB fails with "ERROR 2
+    # Changing File Attributes" on the very files it falls back to backup mode for.
+    args.append("/NP")
 
     # Junction-point exclusion — prevents symlink-based traversal (S4 / H4)
     args.append("/XJ")
@@ -120,7 +136,7 @@ def build_args(
 
     extra = custom_xd.strip()
     if extra:
-        xd.extend(shlex.split(extra))
+        xd.extend(split_exclusions(extra))
     if xd:
         args.append("/XD")
         args.extend(xd)

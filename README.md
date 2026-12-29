@@ -3,7 +3,7 @@
 
 **Surgical file migration from malware-infected NTFS drives.**
 
-Wraps `robocopy` in a tkinter GUI with post-copy magic-byte scanning, parallel SHA-256 integrity verification, double-extension detection, and a full blocked-file audit manifest. Zero external dependencies — Python 3.9+ stdlib only.
+Wraps `robocopy` in a tkinter GUI with post-copy magic-byte scanning, parallel SHA-256 integrity verification, double-extension and hidden-stream detection, and an audit manifest of every flagged file. Zero external dependencies — Python 3.9+ stdlib only.
 
 ![GhostHarvest Homepage](docs/screenshots/GhostHarvest%20Homepage.png)
 
@@ -36,9 +36,10 @@ By disabling AutoPlay and standardizing a highly secure clean environment, I man
 The final spark was a **dream**. I literally had a dream where I built a dedicated software suite that could securely "harvest" files from infected environments. When I woke up, despite knowing nothing about device security at the time, I set to work with a singular focus: bringing that dream GUI into reality.
 
 ### The Evolution to v2.1
-What began as a single-file debug script that I wrote just to recover my own files has evolved into an enterprise-hardened recovery system. Through rigorous iterations, GhostHarvest evolved to include:
+What began as a single-file debug script that I wrote just to recover my own files has evolved into a modular, tested recovery tool. Through rigorous iterations, GhostHarvest evolved to include:
 * **Bidirectional recursion protection** to prevent endless copy loops.
 * **A robust two-pass integrity walk** to verify every copied byte and call out dropped files.
+* **Fail-closed reporting**: a file that cannot be scanned, purged or verified is reported as a problem, never as a success.
 * **Locale-agnostic regex parsers** to handle different OS settings safely.
 * **A hardened post-copy scanner** checking magic byte signatures and double extensions to keep executables out.
 
@@ -60,9 +61,9 @@ We strongly recommend running a full scan with a reputable antivirus (like **Mal
 > [!NOTE]
 > **Does GhostHarvest's design make antivirus scans unnecessary?**
 >
-> While GhostHarvest is extremely secure and built with zero-trust checks (blocking 36 extensions, scanning 16 executable headers, and catching double-extensions), **it operates surgically at the file-transfer level.** It does not scan active system memory, neutralize running rootkits, or disinfect the host OS's kernel. 
+> No. GhostHarvest blocks 36 extensions, checks files against 16 signatures, and catches double extensions and hidden data streams, but **it operates surgically at the file-transfer level.** It does not scan active system memory, neutralize running rootkits, or disinfect the host OS's kernel. 
 > 
-> Think of a deep antivirus clean as the **shields** that neutralize active payloads, and GhostHarvest as the **surgical corridor** that safely extracts only benign, authenticated documents without letting any residual metadata or double-extension triggers escape.
+> Think of a deep antivirus clean as the **shields** that neutralize active payloads, and GhostHarvest as the **surgical corridor** that filters what comes across. Header checks cannot recognise every threat, so scan the recovered files with your antivirus as well.
 
 ---
 
@@ -83,7 +84,7 @@ Ghost Harvest/
 ├── README.md                        # ← you are here
 ├── PRACTICAL_GUIDE.md               # User manual & practical testing guide
 ├── launch.bat                       # Diagnostic launch script
-├── GhostHarvest.py                  # Archived v2 monolith (755 lines)
+├── LICENSE                          # MIT
 │
 └── ghost_harvest/                   # v2.1 modular package
     ├── __init__.py                  # __version__ = "2.1.0"
@@ -94,13 +95,16 @@ Ghost Harvest/
     ├── manifest.py                  # _BLOCKED.txt writer
     ├── rules.py                     # RulesConfig dataclass & disk persistence
     ├── scanner.py                   # Post-copy magic-byte + double-ext scanner
-    ├── settings_dialog.py           # Custom rules & settings modal dialog
+    ├── settings_dialog.py           # "What to keep or block" dialog
+    ├── streams.py                   # NTFS alternate data stream detection & removal
     ├── theme.py                     # Catppuccin Mocha palette + ttk style config
     ├── utils.py                     # Admin detection, UAC elevation, file hashing, path detection
     │
     └── tests/
         ├── __init__.py              # Tests package descriptor
-        └── validate_security.py     # 58-assertion security regression suite
+        ├── test_pipeline.py         # 27 tests, mostly end-to-end with real robocopy
+        ├── test_settings.py         # 12 tests for the rules and their dialog
+        └── validate_security.py     # 56 quick security assertions
 ```
 
 ---
@@ -116,10 +120,12 @@ main.py
         │     ├─► .constants
         │     └─► .utils        (is_file_path)
         ├─► .scanner            (PostCopyScanner)
-        │     └─► .constants
+        │     ├─► .constants
+        │     └─► .streams      (list_alt_streams)
+        ├─► .streams            (remove_alt_streams)
         ├─► .hasher             (ParallelHashVerifier)
         │     ├─► .constants
-        │     └─► .utils        (sha256 / is_file_path)
+        │     └─► .utils        (sha256 / is_file_path / is_link / matches_dir_pattern)
         ├─► .manifest           (write_manifest)
         ├─► .rules              (RulesConfig / JSON persistence)
         │     └─► .constants
@@ -127,7 +133,7 @@ main.py
         │     ├─► .rules
         │     └─► .theme
         ├─► .theme              (apply_theme + colour constants)
-        └─► .utils              (is_admin / elevate / format_size / is_file_path)
+        └─► .utils              (enable_backup_privilege / force_delete / format_size / is_file_path / strip_ansi)
 ```
 
 Every module imports **only** from siblings within the `ghost_harvest` package.
@@ -142,24 +148,25 @@ Each source folder is processed through this sequential pipeline on a daemon thr
 │                                                                      │
 │  ①  ROBOCOPY                                                         │
 │      subprocess.Popen(args_list, shell=False)                        │
-│      Flags: /E /COPY:DAT /MT:N /ZB /R:2 /W:5 /XJ /XF ... /XD ...   │
-│      Exit codes 0–7 = success  │  ≥8 = error                        │
+│      Flags: /E /COPY:DAT /MT:N /ZB /R:2 /W:5 /NP /XJ /XF … /XD …   │
+│      Exit codes 0–7 = success  │  ≥8 = error (steps ②–⑤ still run)  │
 │                                                                      │
 │  ②  POST-COPY SCAN  (scanner.PostCopyScanner)                        │
 │      Walks the DESTINATION — never re-traverses the infected source  │
 │      ├── Magic-byte check (16 signatures × first 16 bytes)           │
 │      ├── Double-extension check  (e.g. report.pdf.exe)               │
+│      ├── Hidden-stream check     (e.g. notes.txt:payload.exe)        │
 │      └── ZIP/OLE allowlist → action = "warn" | "purge"               │
 │                                                                      │
 │  ③  PURGE                                                            │
-│      Deletes every flagged file where action == "purge"              │
+│      Deletes "purge" files (even read-only) · strips hidden streams  │
 │                                                                      │
 │  ④  SHA-256 VERIFY  (hasher.ParallelHashVerifier)                    │
 │      ThreadPoolExecutor walks dest/src, hashes, and compares copies  │
 │      Reports: ok / mismatch / missing from destination / destination-only │
 │                                                                      │
 │  ⑤  MANIFEST  (manifest.write_manifest)                              │
-│      Writes _BLOCKED.txt listing every purged + warned file          │
+│      Appends every flagged file to _BLOCKED.txt                      │
 │                                                                      │
 │  ⑥  SECURITY SUMMARY                                                 │
 │      Prints aggregated stats to the GUI log panel                    │
@@ -203,11 +210,15 @@ The single source of truth for every security-critical value.
 | `BLOAT_DIRS` | `list[str]` | 21 | Folder names passed to robocopy `/XD` |
 | `PLAIN_TEXT_EXTS` | `set[str]` | 65 | Extensions skipped by magic-byte scanner |
 | `EXEC_SIGS` | `list[tuple]` | 16 | `(offset, bytes, label)` for header matching |
-| `ZIP_DOC_EXTS` | `set[str]` | 12 | ZIP-magic exts that get warn-not-purge |
+| `ZIP_DOC_EXTS` | `set[str]` | 13 | ZIP-magic exts that get warn-not-purge |
+| `ARCHIVE_DOC_EXTS` | `set[str]` | 4 | RAR / 7-Zip exts that get warn-not-purge |
+| `FILE_GROUPS` | `list[FileGroup]` | 6 | Plain-language groups shown in the settings dialog |
 | `OLE_DOC_EXTS` | `set[str]` | 6 | OLE-magic exts that get warn-not-purge |
 | `SAFE_SCRIPT_EXTS` | `set[str]` | 10 | Extensions with shebangs that get warn-not-purge |
 | `MAGIC_READ_SIZE` | `int` | — | Bytes read per file for header check (16) |
-| `INTERNAL_PREFIX` | `str` | — | `"_GhostHarvest"` — skipped during verify |
+| `NATIVE_EXEC_LABELS` | `set[str]` | 7 | Signatures that unblocking an archive type never excuses |
+| `LOG_FILENAME` | `str` | — | `"_GhostHarvest_log.txt"` |
+| `MANIFEST_FILENAME` | `str` | — | `"_BLOCKED.txt"` |
 
 ### `rules.py` — Dynamic Rules Configuration
 
@@ -223,9 +234,11 @@ class RulesConfig:
 
 Provides a unified single source of truth for runtime overrides. Synchronizes extension unblocking between Robocopy `/XF` exclusions and `PostCopyScanner` allowlists. Supports persistent JSON storage at `%APPDATA%\GhostHarvest\rules_config.json`.
 
-### `settings_dialog.py` — Rules & Settings Modal
+### `settings_dialog.py` — What to Keep or Block
 
-Provides the `SettingsDialog(tk.Toplevel)` window accessible via the **`⚙ Rules & Settings…`** button. Allows users to unblock extensions, add custom exclusions, and save defaults permanently without touching source code.
+![What to keep or block](docs/screenshots/What%20to%20keep%20or%20block.png)
+
+Provides the `SettingsDialog(tk.Toplevel)` window, opened with **`⚙ Choose what to keep or block…`** or `Ctrl+,`. Each group of file types has a tick box; exceptions and skipped folders can be typed below. `RulesConfig.to_choices()` and `from_choices()` convert between the form and the rules.
 
 ### `command.py` — Robocopy Argument Builder
 
@@ -249,22 +262,30 @@ GUI text box — never passed to `Popen`.
 
 ```python
 class PostCopyScanner:
-    def __init__(self, blocked_exts, skip_dirs, zip_doc_exts, ole_doc_exts, script_doc_exts, scan_plain)
+    def __init__(self, blocked_exts, skip_dirs, zip_doc_exts, ole_doc_exts, script_doc_exts, scan_plain, allowed_exts, archive_exts)
     def scan_file(self, file_path, callback) -> list[dict]
-    def scan_directory(self, directory, callback) -> list[dict]
+    def scan_directory(self, directory, callback, abort_event, ignore) -> list[dict]
 ```
 
 Walks the **destination** after robocopy finishes (never the infected source). If given a single file path, it automatically evaluates that file directly via `scan_file`.
 
-**Decision matrix for magic-byte hits:**
+Files that were already in the destination and have no counterpart in the source are
+left alone and not scanned.
 
-| Magic match | Extension in allowlist? | Action |
+**Decision matrix:**
+
+| Finding | Extension in allowlist? | Action |
 |-------------|------------------------|--------|
 | ZIP (`PK..`) | `.docx`, `.xlsx`, etc. | `warn` |
 | OLE (`D0 CF 11 E0`) | `.doc`, `.xls`, etc. | `warn` |
+| RAR / 7-Zip, including split volumes (`.r00`, `.7z.001`) | `.rar`, `.7z`, `.cbr`, `.cb7` | `warn` |
 | Script with Shebang (`#!`) | `.py`, `.sh`, `.ps1`, etc. (`SAFE_SCRIPT_EXTS`) | `warn` |
-| Any executable sig | No allowlist match | `purge` |
+| Other non-native signature | Extension kept by the user | `warn` |
+| Native code (PE, LNK, ELF, Mach-O) | Kept by the user **and** an openly executable type, e.g. `.exe` | `warn` |
+| Any signature | No allowlist match | `purge` |
 | Double extension detected | — | `purge` |
+| Hidden data stream | — | `strip` (file kept, stream removed; Mark-of-the-Web is preserved) |
+| File or folder cannot be read | — | `unscanned` (run ends as "Done with errors") |
 
 Standalone helpers exposed for testing:
 
@@ -278,10 +299,12 @@ has_double_extension(path: Path, blocked_exts_set: set[str]) -> bool
 ```python
 class ParallelHashVerifier:
     def __init__(self, max_workers: int = 16)
-    def verify(self, src, dest, callback) -> tuple[int, int, int]
+    def verify(self, src, dest, callback, abort_event, *,
+               blocked_exts, skip_dirs, removed) -> tuple[int, int, int]   # ok, fail, missing
 ```
 
-Uses `concurrent.futures.ThreadPoolExecutor`. Supports dual-pass recursive directory verification or direct file-to-file hash comparisons when verifying individual files.
+Uses `concurrent.futures.ThreadPoolExecutor`. Supports dual-pass recursive directory verification or direct file-to-file hash comparisons when verifying individual files. The keyword arguments describe
+what was left out on purpose, so blocked or purged files are not reported as missing.
 
 ### `manifest.py` — Blocked File Manifest
 
@@ -289,9 +312,17 @@ Uses `concurrent.futures.ThreadPoolExecutor`. Supports dual-pass recursive direc
 write_manifest(blocked: list[dict], dest: str) -> Path | None
 ```
 
-Writes `_BLOCKED.txt` with a timestamped header and one entry per flagged file.
-Each entry shows the action taken (`[PURGE]` or `[WARN]`), the file path,
-extension, and reason string.
+Appends a timestamped section to `_BLOCKED.txt`, so earlier runs stay on record.
+Each entry shows the action (`PURGE`, `STRIP`, `WARN`, `BLOCKED`, `UNSCANNED` or
+`FAILED`), the file path, extension, and reason. Files that robocopy filters out by
+extension inside a folder are not listed individually.
+
+### `streams.py` — Alternate Data Streams
+
+| Function | Purpose |
+|----------|---------|
+| `list_alt_streams(path) → list[str]` | Names hidden streams on a file or folder via `FindFirstStreamW` |
+| `remove_alt_streams(path, names)` | Deletes them, leaving content and attributes intact |
 
 ### `utils.py` — System Utilities
 
@@ -300,6 +331,10 @@ extension, and reason string.
 | `is_admin() → bool` | Calls `IsUserAnAdmin()` via ctypes |
 | `elevate()` | Re-launches via `ShellExecuteW("runas")` with **only** `sys.argv[0]` |
 | `sha256(path, chunk) → str` | Streaming SHA-256 in 1 MiB chunks; returns `""` on error |
+| `enable_backup_privilege() → bool` | Lets verification read the protected files `/ZB` copies |
+| `force_delete(path)` | Deletes a file even if it is read-only |
+| `is_link(path) → bool` | Detects symlinks and junctions, which robocopy skips |
+| `matches_dir_pattern(path, patterns) → bool` | Mirrors robocopy `/XD` matching |
 | `format_size(b) → str` | `1234567890` → `"1.15 GB"` |
 | `is_file_path(path) → bool` | Robust file-vs-folder detection with filesystem & extension fallback |
 
@@ -328,7 +363,8 @@ The `GhostHarvest(tk.Tk)` class. Key internal methods:
 | `_debounced_refresh()` | main | 200 ms debounce via `after_cancel`/`after` |
 | `_preflight()` | main→bg | Spawns dry-run thread for file/size estimate |
 | `_start()` | main | Validates inputs, shows confirmation, starts pipeline |
-| `_pipeline(dest)` | **bg** | Runs the 6-step pipeline per folder |
+| `_run_pipeline(settings)` | **bg** | Runs `_pipeline`; reports unexpected errors and unlocks the UI |
+| `_pipeline(settings)` | **bg** | Runs the 6-step pipeline for each queued item |
 | `_stop()` | main | Sets `aborted` flag, kills Popen |
 | `_log(text, tag)` | main | Inserts coloured text into the ScrolledText |
 
@@ -351,6 +387,7 @@ Malwarebytes), where residual infected or suspicious files may remain.
 | Command injection via paths | `shell=False` + list args | None (fully mitigated) |
 | Argument injection in UAC | Only script path passed | None (fully mitigated) |
 | File corruption during copy | SHA-256 source ↔ dest verify | Read errors returning partial data |
+| Payloads in NTFS alternate data streams | Streams removed from copied files and folders | Payload placed in `Zone.Identifier`, which is kept |
 | Macro-enabled Office docs | `.docm`/`.xlsm`/`.pptm` blocked by ext | Manual rename to `.docx` |
 
 ### What it does NOT defend against
@@ -358,11 +395,11 @@ Malwarebytes), where residual infected or suspicious files may remain.
 - **Kernel-level rootkits** — if the OS itself is compromised, no user-mode tool
   is trustworthy. Boot from a clean OS / live USB instead.
 - **Fileless malware** — payloads in registry, WMI, or memory aren't file-based.
+- **Malware inside archives** — `.zip`, `.rar` and `.7z` files are kept by default but
+  never unpacked. Scan them with an antivirus before opening, or untick
+  **Keep compressed archives** to leave them behind.
 - **Encrypted/packed payloads** — a `.dat` file with AES-encrypted malware won't
   trigger any signature. Consider entropy analysis as a future enhancement.
-- **NTFS Alternate Data Streams** — robocopy with `/COPY:DAT` does not copy ADS
-  (which is safe), but the tool doesn't *warn* about ADS on the source. Future
-  enhancement: enumerate streams via `FindFirstStreamW`.
 - **Steganographic payloads** — e.g. Gatak/Stegoloader hiding code in PNG pixels.
   Requires specialised analysis beyond header scanning.
 
@@ -404,12 +441,22 @@ false-positive purges.
 
 Subclass or extend `PostCopyScanner.scan_directory()` in
 [`scanner.py`](ghost_harvest/scanner.py). The scanner yields dicts with
-`action: "purge" | "warn"` — the pipeline in `app.py` consumes these
+`action: "purge" | "strip" | "warn" | "unscanned"` — the pipeline in `app.py` consumes these
 generically, so no changes needed there.
 
 ---
 
 ## Running Tests
+
+End-to-end tests run real migrations on throwaway folders, using harmless files that
+only look like malware. They need Windows. From an
+administrator terminal they also use `/ZB` and check that protected files are rescued:
+
+```powershell
+python -X utf8 -m unittest
+```
+
+Quick security assertions (exits non-zero on failure):
 
 ```powershell
 python -X utf8 ghost_harvest\tests\validate_security.py
@@ -422,11 +469,11 @@ Expected output:
   GhostHarvest v2.1 — Security Validation
 ========================================================
   ...
-  41 passed · 0 failed
+  56 passed · 0 failed
 ========================================================
 ```
 
-The test suite validates every security fix (S1–S7) with concrete assertions:
+The assertions cover the security fixes (S1–S11):
 argument list types, `removeprefix` correctness, `elevate()` source inspection,
 `/XJ` presence, bare-except absence, extension completeness, and signature
 coverage.
@@ -440,15 +487,16 @@ Flags used by GhostHarvest and why:
 | Flag | Purpose | Security relevance |
 |------|---------|-------------------|
 | `/E` | Copy subdirectories including empty ones | — |
-| `/COPY:DAT` | Data + Attributes + Timestamps | Deliberately excludes **S**ecurity (ACLs) and ADS |
+| `/COPY:DAT` | Data + Attributes + Timestamps | Deliberately excludes **S**ecurity (ACLs). Streams are copied, then removed by the scanner |
 | `/MT:N` | Multi-threaded copy (1–32) | — |
 | `/ZB` | Restartable mode → backup mode fallback | Uses `SeBackupPrivilege` to bypass ACLs (desired for recovery) |
+| `/NP` | No percentage display | Required: with it on, `/ZB` fails to rescue protected files |
 | `/R:2 /W:5` | 2 retries, 5 sec wait | Prevents hanging on locked files |
 | `/XJ` | Exclude junction points | **S4** — prevents symlink traversal attacks |
 | `/L` | List only (dry run) | Used by pre-flight scan |
+| `/BYTES` | Exact byte counts | Pre-flight only |
 | `/XF` | Exclude files by pattern | **S6** — 36 dangerous extensions |
 | `/XD` | Exclude directories by name | **H1** — bloat + malware-hiding dirs |
-| `/LOG+:` | Append to log file | Audit trail at destination |
 
 ### Exit code interpretation
 
@@ -463,10 +511,11 @@ Robocopy uses bitmap exit codes:
 | 3 | 8 | **Copy errors** (retry limit exceeded) |
 | 4 | 16 | **Fatal error** (usage / access) |
 
-GhostHarvest treats `0–7` as success, `≥ 8` as error.
+GhostHarvest treats `0–7` as success, `≥ 8` as error. After an error it still scans and
+verifies, because one unreadable file sets code 8 while everything else was copied.
 
 ---
 
 ## Licence
 
-Private tool — not licensed for redistribution.
+Released under the [MIT License](LICENSE).
